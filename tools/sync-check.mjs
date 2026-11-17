@@ -31,7 +31,7 @@ const fresh = () => {
   const db = sq;
   // D1 batch — одна транзакция: при ошибке ничего не применяется
   const DB = { prepare: (q) => new St(db, q), batch: async (ss) => { db.exec('BEGIN'); try { const r = []; for (const s of ss) r.push(await (/^\s*SELECT/i.test(s.q) ? s.all() : s.run())); db.exec('COMMIT'); return r; } catch (e) { db.exec('ROLLBACK'); throw e; } } };
-  ENV = { DB, TRUST_SECRET: 'test-trust-secret-0123456789', TRUST_TAG_MIN: '2', TRUST_COMPLAINT_MIN: '2' };
+  ENV = { DB, TRUST_SECRET: 'test-trust-secret-0123456789', TRUST_TAG_MIN: '2', TRUST_COMPLAINT_MIN: '2', VOTER_AGE_DAYS: '0' };
 };
 let ip = 0;
 const call = async (m, p, b, token) => {

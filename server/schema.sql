@@ -84,7 +84,8 @@ CREATE TABLE IF NOT EXISTS verdicts (
   evidence TEXT,
   checked INTEGER NOT NULL, -- последнее реальное сканирование (архив/reddit)
   updated INTEGER,          -- когда вердикт записан/изменён (1.3.89; у старой базы — migrate-1.3.89.sql)
-  expires INTEGER NOT NULL  -- срок хранения: от записи/продления, не от checked
+  expires INTEGER NOT NULL, -- срок хранения: от записи/продления, не от checked
+  upd_fail INTEGER          -- 1.3.99: последняя попытка обновить вердикт не удалась (вердикт прежний)
 );
 CREATE INDEX IF NOT EXISTS verdicts_expires ON verdicts(expires);
 
@@ -182,3 +183,20 @@ CREATE TABLE IF NOT EXISTS sync_fields (
   PRIMARY KEY (ident, key_no, f)
 );
 CREATE INDEX IF NOT EXISTS sync_fields_ver ON sync_fields(ident, key_no, ver);
+
+-- 1.3.99: п.16 — отставание архива (общий замер по сабу) и пометка «оновлення не вдалося»; Telegram-бот
+CREATE TABLE IF NOT EXISTS archive_state (id INTEGER PRIMARY KEY, newest INTEGER, measured INTEGER);
+CREATE TABLE IF NOT EXISTS tg_wait (  -- кто ждёт результата проверки в боте (chat_id — только до ответа)
+  chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, user TEXT NOT NULL, lang TEXT, t INTEGER NOT NULL,
+  PRIMARY KEY (chat_id, message_id)
+);
+CREATE INDEX IF NOT EXISTS tg_wait_user ON tg_wait(user);
+CREATE TABLE IF NOT EXISTS tg_state (  -- чат по хешу: язык, ожидание текста «повідомити про помилку», лимит запросов
+  chat TEXT PRIMARY KEY, lang TEXT, report_user TEXT, report_until INTEGER, hits INTEGER, hits_t INTEGER
+);
+CREATE TABLE IF NOT EXISTS tg_reports (  -- сообщения об ошибке для владельца (без chat id)
+  id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT, text TEXT NOT NULL, t INTEGER NOT NULL, done INTEGER
+);
+
+-- п.11: ручные решения владельца — причина и метки «как было» (видно только владельцу, наружу не отдаётся)
+CREATE TABLE IF NOT EXISTS verdict_manual (user TEXT PRIMARY KEY, reason TEXT, prev_tags TEXT, t INTEGER NOT NULL);

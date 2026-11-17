@@ -5,7 +5,8 @@
 
 import { runAutoQueue, autoMode } from './autoqueue.js';
 import { syncRoutes } from './sync.js';
-import { acctOf, newCode, trustStatus, trustTagMin, trustComplaintMin, TRUSTED_JOIN, TRUST, normNick, approvePending } from './trust.js';
+import { handleWebhook, notifyWaiters, setupBot, tgCleanup } from './bot.js';
+import { acctOf, newCode, trustStatus, trustTagMin, trustComplaintMin, VOTER_JOIN, TRUSTED_JOIN, PERSON, TRUST, normNick, approvePending } from './trust.js';
 
 const CORS = {
   'access-control-allow-origin': '*',
@@ -58,6 +59,33 @@ function notBlocked(a) {
 // пока личность их не поменяет. Параметры: member, member, member.
 const SAME_PERSON = `SELECT ? UNION SELECT token_hash FROM sync_devices WHERE ident = (SELECT ident FROM sync_devices WHERE token_hash = ?)
   UNION SELECT token_hash FROM members WHERE acct IS NOT NULL AND acct = (SELECT acct FROM members WHERE token_hash = ?)`;
+// п.16: насколько архив отстаёт (общий замер автоочереди по r/tjournal_refugees). null — замера ещё нет / устарел.
+export async function archiveLag(db) {
+  const st = await db.prepare('SELECT newest, measured FROM archive_state WHERE id = 1').first().catch(() => null);
+  if (!st || !st.newest || Date.now() - st.measured > 6 * 3600000) return null;
+  return { lagH: Math.max(0, Math.round((st.measured - st.newest) / 3600000)), measured: toHour(st.measured) };
+}
+const REFRESH_DAY = 300;
+// Поставить ник на обновление. Возвращает { status: 'queued' | 'fresh' | 'manual' | 'busy' | 'limit' | 'bad' }
+export async function requestRefresh(db, raw) {
+  const name = String(raw || '').replace(/^\/?u\//i, '');
+  if (!USER_RE.test(name)) return { status: 'bad' };
+  const user = name.toLowerCase(), now = Date.now();
+  const v = await db.prepare('SELECT checked, evidence FROM verdicts WHERE user = ?').bind(user).first();
+  if (v) {
+    let by = 'auto'; try { by = (JSON.parse(v.evidence || '{}') || {}).by || 'auto'; } catch { /* старый формат */ }
+    if (by === 'manual') return { status: 'manual' };
+    if (now - v.checked < 24 * 3600000) return { status: 'fresh', checked: toDay(v.checked) };
+  }
+  const q = await db.prepare('SELECT status FROM queue WHERE user = ?').bind(user).first();
+  if (q && (q.status === 'refresh' || q.status === 'new')) return { status: 'busy' };
+  const day = await db.prepare("SELECT COUNT(*) n FROM queue WHERE status = 'refresh' AND last > ?").bind(now - 86400000).first();
+  if (day && day.n >= REFRESH_DAY) return { status: 'limit' };
+  await db.prepare(`INSERT INTO queue (user, name, first, last, reports, status) VALUES (?, ?, ?, ?, 1, ?)
+      ON CONFLICT(user) DO UPDATE SET status = excluded.status, last = excluded.last, tries = 0, lease = 0, err = NULL`)
+    .bind(user, name, now, now, v ? 'refresh' : 'new').run();
+  return { status: 'queued' };
+}
 const PUBLIC = 'public'; // общий слой для всех пользователей: жалобы + базовые метки
 // В общий слой идут только базовые метки (свои — нет); видны, когда метку поставили 3+ разных человека (владелец, 09.11).
 const PUBLIC_TAGS = new Set(['зрадойоб', 'орк', 'новорег', 'консерва']);
@@ -151,6 +179,8 @@ const routes = {
     const { member, group } = a;
     const pub = group.id === PUBLIC;
     const items = (Array.isArray(body.items) ? body.items : [body]).slice(0, 100);
+    // общий слой: базовые метки — от всех; НОВЫЕ (свои) — только от довірених (владелец 13.11)
+    const canNew = pub && !!(await db.prepare('SELECT 1 FROM members m JOIN trusted t ON t.acct = m.acct AND t.revoked IS NULL WHERE m.token_hash = ?').bind(member).first());
     const used = await db.prepare('SELECT COUNT(*) n FROM votes WHERE member = ? AND created > ?').bind(member, Date.now() - DAY).first();
     let budget = (pub ? PUBLIC_TAG_LIMIT : DAILY_TAG_LIMIT) - used.n;
     const now = Date.now();
@@ -159,7 +189,7 @@ const routes = {
       const name = String(it.user || '').replace(/^\/?u\//i, '');
       if (!USER_RE.test(name)) continue;
       const user = name.toLowerCase();
-      const tags = [...new Set((it.tags || []).map(cleanTag).filter((t) => t && (!pub || PUBLIC_TAGS.has(t))))].slice(0, 10);
+      const tags = [...new Set((it.tags || []).map(cleanTag).filter((t) => t && (!pub || PUBLIC_TAGS.has(t) || canNew)))].slice(0, 10);
       // п.15: голос — личности, а не устройства: правка с любого её устройства сразу заменяет голоса всех её устройств
       // (снял метку на телефоне — комп, даже выключенный, больше не голосует)
       stmts.push(db.prepare(`DELETE FROM votes WHERE group_id = ? AND user = ? AND member IN (${SAME_PERSON})`).bind(group.id, user, member, member, member));
@@ -175,17 +205,21 @@ const routes = {
   // Метки группы для списка ников: { users: [...] } → { users: { ник: { метка: голосов } } }
   'POST /lookup': async (db, body, req, env) => {
     const { group } = await auth(db, req);
-    const pub = group.id === PUBLIC; // общий слой: считаем только довірених, один аккаунт = один голос (п.14)
+    const pub = group.id === PUBLIC; // общий слой: базовые метки и жалобы — установки 7+ дней, один человек = один голос; новые метки — только довірені
     const names = [...new Set((body.users || []).map((u) => String(u).toLowerCase()).filter((u) => USER_RE.test(u)))].slice(0, 400);
     const out = {};
     const complaints = {};
-    for (const part of chunk(names, 90)) { // у D1 лимит 100 параметров на запрос
+    for (const part of chunk(names, pub ? 45 : 90)) { // у D1 лимит 100 параметров на запрос (в общем слое ники дважды)
       const ph = part.map(() => '?').join(',');
       const [v, c] = await db.batch(pub ? [
-        db.prepare(`SELECT v.user, v.tag, COUNT(DISTINCT tm.acct) c FROM votes v ${TRUSTED_JOIN('v')}
-            WHERE v.group_id = ? AND v.user IN (${ph}) GROUP BY v.user, v.tag HAVING c >= ?`).bind(group.id, ...part, trustTagMin(env)),
+        // базовые метки — любые установки 7+ дней (один человек = один голос), новые — только довірені аккаунты
+        db.prepare(`SELECT v.user, v.tag, COUNT(DISTINCT ${PERSON}) c FROM votes v ${VOTER_JOIN('v', env)}
+            WHERE v.group_id = ? AND v.user IN (${ph}) AND v.tag IN ('зрадойоб', 'орк', 'новорег', 'консерва') GROUP BY v.user, v.tag HAVING c >= ?
+          UNION ALL SELECT v.user, v.tag, COUNT(DISTINCT tm.acct) c FROM votes v ${TRUSTED_JOIN('v')}
+            WHERE v.group_id = ? AND v.user IN (${ph}) AND v.tag NOT IN ('зрадойоб', 'орк', 'новорег', 'консерва') GROUP BY v.user, v.tag HAVING c >= ?`)
+          .bind(group.id, ...part, trustTagMin(env), group.id, ...part, trustTagMin(env)),
         // общий слой: один аккаунт = ОДИН голос против ника (n = p) — повторные жалобы/причины не добавляют голосов
-        db.prepare(`SELECT c.user, COUNT(DISTINCT tm.acct) n, COUNT(DISTINCT tm.acct) p FROM complaints c ${TRUSTED_JOIN('c')}
+        db.prepare(`SELECT c.user, COUNT(DISTINCT ${PERSON}) n, COUNT(DISTINCT ${PERSON}) p FROM complaints c ${VOTER_JOIN('c', env)}
             WHERE c.group_id = ? AND c.user IN (${ph}) GROUP BY c.user HAVING p >= ?`).bind(group.id, ...part, trustComplaintMin(env)),
       ] : [
         db.prepare(`SELECT user, tag, COUNT(*) c FROM votes WHERE group_id = ? AND user IN (${ph}) GROUP BY user, tag HAVING c >= ?`).bind(group.id, ...part, group.minVotes),
@@ -200,9 +234,9 @@ const routes = {
     const now = Date.now();
     for (const part of chunk(names, 90)) {
       const ph = part.map(() => '?').join(',');
-      const r = await db.prepare(`SELECT user, tags, evidence, checked FROM verdicts WHERE expires > ? AND user IN (${ph})`).bind(now, ...part).all();
+      const r = await db.prepare(`SELECT user, tags, evidence, checked, upd_fail FROM verdicts WHERE expires > ? AND user IN (${ph})`).bind(now, ...part).all();
       for (const x of r.results) {
-        try { verdicts[x.user] = { tags: JSON.parse(x.tags), ev: x.evidence ? JSON.parse(x.evidence) : null, checked: toDay(x.checked) }; } catch { /* битая строка — пропускаем */ }
+        try { verdicts[x.user] = { tags: JSON.parse(x.tags), ev: x.evidence ? JSON.parse(x.evidence) : null, checked: toDay(x.checked), ...(x.upd_fail ? { updFail: toDay(x.upd_fail) } : {}) }; } catch { /* битая строка — пропускаем */ }
       }
     }
     return json({ users: out, complaints, verdicts, minVotes: pub ? trustTagMin(env) : group.minVotes, trusted: pub });
@@ -216,13 +250,16 @@ const routes = {
     const now = Date.now();
     for (const part of chunk(names, 90)) {
       const ph = part.map(() => '?').join(',');
-      const r = await db.prepare(`SELECT user, tags, evidence, checked FROM verdicts WHERE expires > ? AND user IN (${ph})`).bind(now, ...part).all();
+      const r = await db.prepare(`SELECT user, tags, evidence, checked, upd_fail FROM verdicts WHERE expires > ? AND user IN (${ph})`).bind(now, ...part).all();
       for (const x of r.results) {
-        try { verdicts[x.user] = { tags: JSON.parse(x.tags), ev: x.evidence ? JSON.parse(x.evidence) : null, checked: toDay(x.checked) }; } catch { /* битая строка */ }
+        try { verdicts[x.user] = { tags: JSON.parse(x.tags), ev: x.evidence ? JSON.parse(x.evidence) : null, checked: toDay(x.checked), ...(x.upd_fail ? { updFail: toDay(x.upd_fail) } : {}) }; } catch { /* битая строка */ }
       }
     }
-    return json({ verdicts });
+    return json({ verdicts, archive: await archiveLag(db) });
   },
+  // п.16 / бот: «перевірити актуальність» — поставить ник на обновление через архив (без входа, как /verdicts).
+  // Не чаще раза в сутки на ник; ручной вердикт владельца не обновляется; всего не больше REFRESH_DAY запросов в сутки.
+  'POST /refresh': async (db, body) => json(await requestRefresh(db, body && body.user)),
 
   // Очередь новых ников: { items: [{ user, tags, ev }] } — ники, которые расширение проверило само и которых нет на сервере.
   // Только общий слой (токен выдаётся автоматически). Метки/цифры — предварительные: не публикуются, только подсказка владельцу.
@@ -286,9 +323,9 @@ const routes = {
       .bind(group.id, member, user, name, thing, cleanSub(body.sub), cleanTag(body.reason) || null, link, toHour(Date.now()))
       .run();
     const c = group.id === PUBLIC
-      ? await db.prepare(`SELECT COUNT(DISTINCT tm.acct) n, COUNT(DISTINCT tm.acct) p FROM complaints c ${TRUSTED_JOIN('c')} WHERE c.group_id = ? AND c.user = ?`).bind(group.id, user).first()
+      ? await db.prepare(`SELECT COUNT(DISTINCT ${PERSON}) n, COUNT(DISTINCT ${PERSON}) p FROM complaints c ${VOTER_JOIN('c', env)} WHERE c.group_id = ? AND c.user = ?`).bind(group.id, user).first()
       : await db.prepare('SELECT COUNT(*) n, COUNT(DISTINCT member) p FROM complaints WHERE group_id = ? AND user = ?').bind(group.id, user).first();
-    const hidden = group.id === PUBLIC && c.p < trustComplaintMin(env); // ниже порога (довірених) чужие жалобы не раскрываем
+    const hidden = group.id === PUBLIC && c.p < trustComplaintMin(env); // ниже порога чужие жалобы не раскрываем
     return json({ ok: true, complaints: hidden ? { n: 0, p: 0 } : { n: c.n, p: c.p } });
   },
 
@@ -315,11 +352,11 @@ const routes = {
   // Все жалобы группы (последние 1000), с пометкой, какие мои.
   'GET /complaints': async (db, _b, req, env) => {
     const { member, group } = await auth(db, req);
-    // В общем слое (п.14): мои жалобы + жалобы ДОВІРЕНИХ на тех, на кого пожаловались минимум N разных довірених аккаунтов.
+    // В общем слое: мои жалобы + жалобы засчитанных установок (7+ дней) на тех, на кого пожаловались минимум N разных людей.
     const pubSql = `SELECT member, user, name, thing, sub, reason, link, created FROM complaints
         WHERE group_id = ?1 AND (member = ?2 OR (
-          member IN (SELECT m.token_hash FROM members m JOIN trusted t ON t.acct = m.acct AND t.revoked IS NULL)
-          AND user IN (SELECT c.user FROM complaints c ${TRUSTED_JOIN('c')} WHERE c.group_id = ?1 GROUP BY c.user HAVING COUNT(DISTINCT tm.acct) >= ?3)))
+          member IN (SELECT c2.member FROM complaints c2 ${VOTER_JOIN('c2', env)} WHERE c2.group_id = ?1)
+          AND user IN (SELECT c.user FROM complaints c ${VOTER_JOIN('c', env)} WHERE c.group_id = ?1 GROUP BY c.user HAVING COUNT(DISTINCT ${PERSON}) >= ?3)))
         ORDER BY created DESC, user, thing LIMIT 1000`;
     const grpSql = `SELECT member, user, name, thing, sub, reason, link, created FROM complaints
         WHERE group_id = ?1 AND (member = ?2 OR user IN (SELECT user FROM complaints WHERE group_id = ?1 GROUP BY user HAVING COUNT(DISTINCT member) >= ?3))
@@ -403,12 +440,92 @@ const routes = {
       // Перезаливка по новым правилам не «омолаживает» проверку.
       const c = Number(it.checked);
       const checked = Number.isFinite(c) && c > 0 && c <= now ? Math.floor(c) : now;
-      stmts.push(db.prepare('INSERT OR REPLACE INTO verdicts (user, name, tags, evidence, checked, updated, expires) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      // ручной вердикт владельца (п.11) пакетная заливка (check-tj, перезаливки) НЕ трогает
+      stmts.push(db.prepare(`INSERT INTO verdicts (user, name, tags, evidence, checked, updated, expires) VALUES (?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(user) DO UPDATE SET name = excluded.name, tags = excluded.tags, evidence = excluded.evidence, checked = excluded.checked,
+            updated = excluded.updated, expires = excluded.expires, upd_fail = NULL
+          WHERE COALESCE(json_extract(verdicts.evidence, '$.by'), 'auto') != 'manual'`)
         .bind(name.toLowerCase(), name, JSON.stringify(tags), ev, checked, now, now + VERDICT_TTL));
     }
     await db.prepare('DELETE FROM verdicts WHERE expires < ?').bind(now).run(); // просроченные чистим заодно
     if (stmts.length) await db.batch(stmts);
     return json({ ok: true, saved: stmts.length });
+  },
+
+  // п.11 Ручной вердикт владельца (панель /panel/): посмотреть ник — вердикт + ручная пометка (причина видна ТОЛЬКО владельцу)
+  'GET /admin/verdict': async (db, _b, req) => {
+    await adminAuth(db, req);
+    const user = String(new URL(req.url).searchParams.get('user') || '').trim().replace(/^.*reddit\.com\/(?:u|user)\//i, '').replace(/^\/?u\//i, '').replace(/[/?#].*$/, '').toLowerCase();
+    if (!USER_RE.test(user)) fail(400, 'Некорректный ник');
+    const [v, m, q] = await db.batch([
+      db.prepare('SELECT name, tags, evidence, checked, updated, expires, upd_fail FROM verdicts WHERE user = ?').bind(user),
+      db.prepare('SELECT reason, prev_tags, t FROM verdict_manual WHERE user = ?').bind(user),
+      db.prepare('SELECT status, checked, err FROM queue WHERE user = ?').bind(user),
+    ]);
+    const r = v.results[0], mm = m.results[0];
+    return json({ user, verdict: r ? { name: r.name, tags: JSON.parse(r.tags), ev: r.evidence ? JSON.parse(r.evidence) : null, checked: r.checked,
+      updated: r.updated, expires: r.expires, updFail: r.upd_fail || null } : null,
+      manual: mm ? { reason: mm.reason, prevTags: mm.prev_tags ? JSON.parse(mm.prev_tags) : null, t: mm.t } : null, queue: q.results[0] || null });
+  },
+  // Поставить ручной вердикт: { user, tags, reason }. Цифры автопроверки сохраняются (окно ника объясняет метку ими),
+  // ev.by = 'manual' — автоматика (обновление, продление, check-tj) его не перезаписывает. Живёт год.
+  'POST /admin/verdict/manual': async (db, body, req) => {
+    await adminAuth(db, req);
+    const name = String(body.user || '').replace(/^\/?u\//i, '');
+    if (!USER_RE.test(name)) fail(400, 'Некорректный ник');
+    const user = name.toLowerCase(), now = Date.now();
+    const tags = [...new Set((Array.isArray(body.tags) ? body.tags : []).map(String).filter((t) => VERDICT_TAGS.has(t)))];
+    if (!tags.length) fail(400, 'Нужна хотя бы одна метка (или clean)');
+    if (tags.includes('clean') && tags.length > 1) fail(400, '«clean» — только без других меток');
+    const reason = String(body.reason || '').trim().slice(0, 300);
+    const old = await db.prepare('SELECT name, tags, evidence, checked FROM verdicts WHERE user = ?').bind(user).first();
+    let ev = {};
+    try { ev = old && old.evidence ? JSON.parse(old.evidence) : {}; } catch { ev = {}; }
+    const wasManual = ev.by === 'manual';
+    ev.by = 'manual';
+    let evs = JSON.stringify(ev);
+    if (evs.length > 2000) evs = JSON.stringify({ by: 'manual' });
+    await db.batch([
+      db.prepare(`INSERT INTO verdicts (user, name, tags, evidence, checked, updated, expires, upd_fail) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+          ON CONFLICT(user) DO UPDATE SET tags = excluded.tags, evidence = excluded.evidence, updated = excluded.updated, expires = excluded.expires, upd_fail = NULL`)
+        .bind(user, (old && old.name) || name, JSON.stringify(tags), evs, (old && old.checked) || now, now, now + 365 * DAY),
+      // «как было» запоминаем только при ПЕРВОМ ручном решении (повторная правка не затирает автоматический оригинал)
+      db.prepare(`INSERT INTO verdict_manual (user, reason, prev_tags, t) VALUES (?, ?, ?, ?)
+          ON CONFLICT(user) DO UPDATE SET reason = excluded.reason, t = excluded.t`)
+        .bind(user, reason || null, wasManual ? null : (old ? old.tags : null), now),
+    ]);
+    return json({ ok: true, user, tags });
+  },
+  // Снять ручное решение: вернуть автоматике. Метки — как были до ручного решения, и ник — в очередь на перепроверку.
+  'POST /admin/verdict/auto': async (db, body, req) => {
+    await adminAuth(db, req);
+    const user = String(body.user || '').replace(/^\/?u\//i, '').toLowerCase();
+    if (!USER_RE.test(user)) fail(400, 'Некорректный ник');
+    const now = Date.now();
+    const [v, m] = await db.batch([
+      db.prepare('SELECT name, tags, evidence FROM verdicts WHERE user = ?').bind(user),
+      db.prepare('SELECT prev_tags FROM verdict_manual WHERE user = ?').bind(user),
+    ]);
+    const r = v.results[0];
+    if (!r) fail(404, 'Вердикта нет');
+    let ev = {};
+    try { ev = r.evidence ? JSON.parse(r.evidence) : {}; } catch { ev = {}; }
+    ev.by = 'auto';
+    const prev = m.results[0] && m.results[0].prev_tags;
+    await db.batch([
+      db.prepare('UPDATE verdicts SET tags = ?, evidence = ?, updated = ?, expires = ? WHERE user = ?')
+        .bind(prev || r.tags, JSON.stringify(ev), now, now + VERDICT_TTL, user),
+      db.prepare('DELETE FROM verdict_manual WHERE user = ?').bind(user),
+      db.prepare(`INSERT INTO queue (user, name, first, last, reports, status) VALUES (?, ?, ?, ?, 0, 'refresh')
+          ON CONFLICT(user) DO UPDATE SET status = 'refresh', lease = 0`).bind(user, r.name, now, now),
+    ]);
+    return json({ ok: true, user, tags: JSON.parse(prev || r.tags) });
+  },
+  // Список ручных решений
+  'GET /admin/verdicts/manual': async (db, _b, req) => {
+    await adminAuth(db, req);
+    const { results } = await db.prepare(`SELECT m.user, v.name, v.tags, m.reason, m.t FROM verdict_manual m LEFT JOIN verdicts v ON v.user = m.user ORDER BY m.t DESC LIMIT 500`).all();
+    return json({ items: results.map((x) => ({ user: x.user, name: x.name || x.user, tags: x.tags ? JSON.parse(x.tags) : [], reason: x.reason, t: x.t })) });
   },
 
   // Снять вердикт с ника (только владелец): { user }
@@ -537,6 +654,45 @@ const routes = {
     return json({ runs: results });
   },
 
+  // Сводка для страницы /panel/ (только владелец, только числа: ни ников пользователей, ни токенов, ни IP).
+  'GET /admin/stats': async (db, _b, req, env) => {
+    await adminAuth(db, req);
+    const now = Date.now(), D = 86400000, from30 = now - 30 * D, from7 = now - 7 * D;
+    const day = (col) => `date(${col} / 1000, 'unixepoch')`;
+    const r = await db.batch([
+      db.prepare(`SELECT ${day('created')} d, COUNT(*) n FROM members WHERE group_id = 'public' AND created > ? GROUP BY d ORDER BY d`).bind(from30), // 0
+      db.prepare(`SELECT (SELECT COUNT(*) FROM members WHERE group_id = 'public') pub, (SELECT COUNT(*) FROM members WHERE group_id != 'public') grp,
+        (SELECT COUNT(*) FROM members WHERE group_id = 'public' AND created > ?) pub7,
+        (SELECT COUNT(DISTINCT member) FROM queue_rep WHERE created > ?) helpers7, (SELECT COUNT(DISTINCT member) FROM queue_rep) helpers,
+        (SELECT COUNT(*) FROM votes WHERE group_id = 'public') pv, (SELECT COUNT(*) FROM complaints WHERE group_id = 'public') pc,
+        (SELECT COUNT(*) FROM votes WHERE group_id != 'public') gv, (SELECT COUNT(*) FROM complaints WHERE group_id != 'public') gc,
+        (SELECT COUNT(*) FROM sync_ident) sync, (SELECT COUNT(*) FROM trusted WHERE revoked IS NULL) trusted, (SELECT COUNT(*) FROM trust_pending) pending,
+        (SELECT COUNT(*) FROM tg_state WHERE chat != '__owner__') tg`).bind(from7, from7), // 1
+      db.prepare(`SELECT COUNT(*) n, SUM(expires < ?) exp7, SUM(upd_fail IS NOT NULL) fail, SUM(json_extract(evidence, '$.by') = 'manual') manual FROM verdicts WHERE expires > ?`).bind(now + 7 * D, now), // 2
+      db.prepare(`SELECT j.value tag, COUNT(*) n FROM verdicts v, json_each(v.tags) j WHERE v.expires > ? GROUP BY j.value ORDER BY n DESC`).bind(now), // 3
+      db.prepare(`SELECT ${day('checked')} d, COUNT(*) n FROM verdicts WHERE expires > ? AND checked > ? GROUP BY d ORDER BY d`).bind(now, from30), // 4
+      db.prepare(`SELECT ${day('expires')} d, COUNT(*) n FROM verdicts WHERE expires > ? AND expires < ? GROUP BY d ORDER BY d`).bind(now, now + 30 * D), // 5
+      db.prepare('SELECT status, COUNT(*) n FROM queue GROUP BY status'), // 6
+      db.prepare(`SELECT ${day('first')} d, COUNT(*) n FROM queue WHERE first > ? AND reports > 0 GROUP BY d ORDER BY d`).bind(from30), // 7 (без строк продления)
+      db.prepare(`SELECT COUNT(*) runs, SUM(nicks) nicks, SUM(ok) ok, SUM(errors) errors, MAX(t) last FROM autoqueue_runs WHERE t > ?`).bind(now - D), // 8
+      db.prepare('SELECT newest, measured FROM archive_state WHERE id = 1'), // 9
+      db.prepare('SELECT id, user, text, t, done FROM tg_reports ORDER BY t DESC LIMIT 30'), // 10
+      db.prepare(`SELECT SUM(err IS NULL AND checked > ?) ok24, SUM(err IS NOT NULL AND checked > ?) fail24 FROM queue WHERE status = 'renew'`).bind(now - D, now - D), // 11
+    ]);
+    const rows = (i) => r[i].results || [], one = (i) => rows(i)[0] || {};
+    const st = Object.fromEntries(rows(6).map((x) => [x.status, x.n]));
+    const a = one(9);
+    return json({
+      now, mode: autoMode(env || {}), perRun: Number((env && env.AUTOQUEUE_PER_RUN) || 0),
+      installs: { ...one(1), byDay: rows(0) },
+      verdicts: { ...one(2), tags: rows(3), byDay: rows(4), expiring: rows(5) },
+      queue: { ...st, byDay: rows(7) },
+      runs24: one(8), renew: { on: String((env && env.AUTOQUEUE_RENEW) || '') === '1', ...one(11) },
+      archive: a.newest ? { lagH: Math.round((a.measured - a.newest) / 36e5), measured: a.measured } : null,
+      reports: rows(10),
+    });
+  },
+
   // Статистика очереди (только владелец)
   'GET /admin/queue/stats': async (db, _b, req) => {
     await adminAuth(db, req);
@@ -607,11 +763,23 @@ const routes = {
 };
 
 Object.assign(routes, syncRoutes({ auth, fail, json, sha, PUBLIC })); // синхронизация по ключу (п.15)
+// Telegram-бот (1.3.99): подключение webhook/команд и сообщения об ошибках — только владелец
+routes['POST /admin/tg/setup'] = async (db, _b, req, env) => {
+  await adminAuth(db, req);
+  if (!env.TG_TOKEN || !env.TG_SECRET) fail(400, 'Бот не настроен: нужны секреты TG_TOKEN и TG_SECRET');
+  return json(await setupBot(env, new URL(req.url).origin));
+};
+routes['GET /admin/tg/reports'] = async (db, _b, req) => {
+  await adminAuth(db, req);
+  const r = await db.prepare('SELECT id, user, text, t, done FROM tg_reports ORDER BY id DESC LIMIT 200').all();
+  return json({ reports: r.results || [] });
+};
 
 export default {
   async fetch(req, env) {
     if (req.method === 'OPTIONS') return new Response(null, { headers: CORS });
     const url = new URL(req.url);
+    if (req.method === 'POST' && url.pathname === '/tg/hook') return handleWebhook(req, env); // Telegram-бот (1.3.99)
     const route = routes[`${req.method} ${url.pathname.replace(/\/+$/, '') || '/'}`];
     if (!route) return json({ error: 'Не найдено' }, 404);
     try {
@@ -623,6 +791,7 @@ export default {
   },
   // Расписание Cloudflare (wrangler.toml [triggers]): один проход автоочереди
   async scheduled(_event, env, ctx) {
-    ctx.waitUntil(runAutoQueue(env.DB, env).catch((e) => console.log('autoqueue:', e && e.message)));
+    ctx.waitUntil(runAutoQueue(env.DB, env, { onResult: (user, v) => notifyWaiters(env.DB, env, user, v) })
+      .then(() => tgCleanup(env.DB)).catch((e) => console.log('autoqueue:', e && e.message)));
   },
 };

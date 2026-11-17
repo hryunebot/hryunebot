@@ -188,6 +188,8 @@ ok('длинные цифры не сохраняются', row && row.pre_ev ==
   // ---- скорость (13.11): кэш ответов архива, повтор только упавшего, растущая задержка, порядок, замеры, сбой профиля ----
   {
     sq.exec("DELETE FROM queue; DELETE FROM autoqueue_test; DELETE FROM archive_cache; DELETE FROM autoqueue_runs; DELETE FROM verdicts;");
+    // замер отставания архива (п.16) уже свежий — в этих тестах считаем только запросы проверки ника
+    sq.prepare('INSERT OR REPLACE INTO archive_state (id, newest, measured) VALUES (1, ?, ?)').run(NOW - 3600000, NOW + 10 * 86400000);
     const ok200 = (body) => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
     const mkFetch = (failRe) => { const calls = []; const f = async (u) => { u = String(u); calls.push(u);
       if (failRe && failRe.test(u)) return new Response('{"error":"Timeout. Maybe slow down a bit"}', { status: 500 });
@@ -308,6 +310,73 @@ ok('длинные цифры не сохраняются', row && row.pre_ev ==
   // ручной запуск — только владелец
   const [s1] = await call('POST', '/admin/autoqueue/run', {});
   ok('ручной запуск автоочереди без ключа — 403', s1 === 403);
+}
+
+// ---------- п.16: «перевірити актуальність», ручной вердикт не трогаем, отставание архива ----------
+{
+  const NOW = Date.now(), DAY = 86400000;
+  sq.exec("DELETE FROM queue; DELETE FROM verdicts; DELETE FROM archive_state;");
+  const put = (u, tags, ev, checked) => sq.prepare('INSERT INTO verdicts (user, name, tags, evidence, checked, updated, expires) VALUES (?, ?, ?, ?, ?, ?, ?)').run(u.toLowerCase(), u, JSON.stringify(tags), JSON.stringify(ev), checked, checked, NOW + 20 * DAY);
+  put('Old_Auto', ['clean'], { by: 'auto' }, NOW - 3 * DAY); put('Owner_Said', ['ork'], { by: 'manual' }, NOW - 3 * DAY); put('Just_Checked', ['clean'], { by: 'auto' }, NOW - 3600000);
+  const R = async (u) => (await call('POST', '/refresh', { user: u }))[1].status;
+  ok('refresh: старый автоматический — в очередь', (await R('Old_Auto')) === 'queued');
+  ok('  повтор — «уже в очереди»', (await R('u/old_auto')) === 'busy');
+  ok('  ручной вердикт владельца — не трогаем', (await R('Owner_Said')) === 'manual');
+  ok('  проверен меньше суток назад — актуален', (await R('Just_Checked')) === 'fresh');
+  ok('  мусор вместо ника — bad', (await R('../x')) === 'bad');
+  ok('  ника нет в базе — в очередь как новый', (await R('Brand_New')) === 'queued' && sq.prepare("SELECT status FROM queue WHERE user = 'brand_new'").get().status === 'new');
+  const lagFetch = async (u) => new Response(JSON.stringify({ data: String(u).includes('subreddit=tjournal_refugees&limit=1') ? [{ created_utc: Math.floor((NOW - 30 * 3600000) / 1000), subreddit: 'tjournal_refugees' }] : [] }), { status: 200 });
+  const newCheck = async () => ({ tags: ['ork?'], ev: { by: 'auto', ork: { n: 9, up: 6, down: 1 } }, raw: {} });
+  const got = [];
+  let r = await aq.runAutoQueue(DB, { AUTOQUEUE: 'publish', AUTOQUEUE_PER_RUN: '3' }, { now: NOW, check: newCheck, fetch: lagFetch, onResult: async (u, v) => { got.push([u, !!v]); } });
+  const V = (u) => sq.prepare('SELECT * FROM verdicts WHERE user = ?').get(u);
+  ok('refresh: живой автоматический вердикт обновлён (метки, дата скана)', JSON.parse(V('old_auto').tags)[0] === 'ork?' && V('old_auto').checked === NOW, JSON.stringify(r.done));
+  ok('  в новый вердикт записано отставание архива (~30 ч)', JSON.parse(V('old_auto').evidence).lagH === 30, V('old_auto').evidence);
+  ok('  ручной вердикт владельца остался как был', JSON.parse(V('owner_said').tags)[0] === 'ork');
+  ok('  ожидающим сообщили о результате (для бота)', got.some(([u, ok2]) => u === 'old_auto' && ok2), JSON.stringify(got));
+  const [, lk] = await call('POST', '/verdicts', { users: ['old_auto'] });
+  ok('/verdicts отдаёт отставание архива', lk.archive && lk.archive.lagH === 30, JSON.stringify(lk.archive));
+  // обновление сорвалось — старый вердикт остаётся с пометкой
+  sq.prepare("UPDATE verdicts SET checked = ? WHERE user = 'old_auto'").run(NOW - 3 * DAY);
+  ok('  снова в очередь (через сутки)', (await R('Old_Auto')) === 'queued');
+  r = await aq.runAutoQueue(DB, { AUTOQUEUE: 'publish' }, { now: NOW + 1000, check: async () => { throw new Error('comments: timeout'); }, fetch: lagFetch });
+  ok('обновление не вышло: вердикт прежний, пометка upd_fail', JSON.parse(V('old_auto').tags)[0] === 'ork?' && V('old_auto').upd_fail === NOW + 1000, JSON.stringify(V('old_auto')));
+  const [, lk2] = await call('POST', '/verdicts', { users: ['old_auto'] });
+  ok('  /verdicts отдаёт updFail', !!(lk2.verdicts.old_auto && lk2.verdicts.old_auto.updFail));
+}
+
+// ---------- п.8: продление вердиктов, пока очередь пуста (AUTOQUEUE_RENEW) ----------
+{
+  const NOW = Date.now(), DAY = 86400000;
+  sq.exec("DELETE FROM queue; DELETE FROM queue_rep; DELETE FROM verdicts; DELETE FROM archive_state;");
+  sq.prepare('INSERT INTO archive_state (id, newest, measured) VALUES (1, ?, ?)').run(NOW - 3600000, NOW); // замер отставания свежий — сеть не нужна
+  const put = (u, tags, by, checked, expires) => sq.prepare('INSERT INTO verdicts (user, name, tags, evidence, checked, updated, expires) VALUES (?, ?, ?, ?, ?, ?, ?)').run(u.toLowerCase(), u, JSON.stringify(tags), JSON.stringify({ by }), checked, checked, expires);
+  put('Soon_Gone', ['clean'], 'auto', NOW - 25 * DAY, NOW + 5 * DAY);
+  put('Later_Gone', ['clean'], 'auto', NOW - 20 * DAY, NOW + 10 * DAY);
+  put('Owner_Mark', ['ork'], 'manual', NOW - 29 * DAY, NOW + 1 * DAY);
+  put('Fresh_Scan', ['clean'], 'auto', NOW - 2 * DAY, NOW + 2 * DAY);
+  const V = (u) => sq.prepare('SELECT * FROM verdicts WHERE user = ?').get(u);
+  const chk = async () => ({ tags: ['watch?'], ev: { by: 'auto' }, raw: {} });
+  const ENVR = { AUTOQUEUE: 'publish', AUTOQUEUE_RENEW: '1', AUTOQUEUE_PER_RUN: '1' };
+  let r = await aq.runAutoQueue(DB, { AUTOQUEUE: 'publish', AUTOQUEUE_PER_RUN: '1' }, { now: NOW, check: chk });
+  ok('продление выключено (нет AUTOQUEUE_RENEW) — ничего не трогает', r.done.length === 0);
+  sq.prepare("INSERT INTO queue (user, name, first, last, reports, status) VALUES ('brand_new_q', 'Brand_New_Q', ?, ?, 1, 'new')").run(NOW - 1, NOW - 1);
+  r = await aq.runAutoQueue(DB, ENVR, { now: NOW, check: chk });
+  ok('очередь не пуста — сначала новый ник, продление ждёт', r.done.length === 1 && r.done[0].user === 'Brand_New_Q' && !r.done[0].renew, JSON.stringify(r.done));
+  r = await aq.runAutoQueue(DB, ENVR, { now: NOW + 1000, check: chk });
+  ok('очередь пуста — продлевается тот, кто сгорит раньше (ручной владельца не трогаем)', r.done[0] && r.done[0].user === 'Soon_Gone' && r.done[0].renew, JSON.stringify(r.done));
+  ok('  вердикт обновлён: метки, дата скана, +30 дней', JSON.parse(V('soon_gone').tags)[0] === 'watch?' && V('soon_gone').checked === NOW + 1000 && V('soon_gone').expires === NOW + 1000 + 30 * DAY);
+  ok('  ручной вердикт владельца не тронут', V('owner_mark').checked === NOW - 29 * DAY && JSON.parse(V('owner_mark').tags)[0] === 'ork');
+  ok('  в «новые ники» строка продления не попадает (reports = 0)', sq.prepare("SELECT reports FROM queue WHERE user = 'soon_gone'").get().reports === 0);
+  r = await aq.runAutoQueue(DB, ENVR, { now: NOW + 2000, check: async () => { throw new Error('comments: timeout'); } });
+  ok('продление сорвалось — вердикт как был, без пометки «не вдалося»', r.done[0] && r.done[0].user === 'Later_Gone' && r.done[0].error && V('later_gone').upd_fail == null && JSON.parse(V('later_gone').tags)[0] === 'clean', JSON.stringify(r.done));
+  r = await aq.runAutoQueue(DB, ENVR, { now: NOW + 3000, check: chk });
+  ok('  сорвавшийся не дёргаем сразу; скан моложе недели не продлеваем — делать нечего', r.done.length === 0, JSON.stringify(r.done));
+  r = await aq.runAutoQueue(DB, ENVR, { now: NOW + 7 * 3600000, check: chk });
+  ok('  через 6+ часов — повтор продления удался', r.done[0] && r.done[0].user === 'Later_Gone' && r.done[0].renew && JSON.parse(V('later_gone').tags)[0] === 'watch?', JSON.stringify(r.done));
+  r = await aq.runAutoQueue(DB, { AUTOQUEUE: 'test', AUTOQUEUE_RENEW: '1' }, { now: NOW + 8 * 3600000, check: chk });
+  ok('в режиме test продление не публикует', r.done.every((x) => !x.renew));
+  sq.exec("DELETE FROM queue; DELETE FROM verdicts;");
 }
 
 console.log(bad ? `ОШИБОК: ${bad}` : 'Все проверки очереди на сервере пройдены.');

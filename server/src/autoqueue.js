@@ -21,10 +21,14 @@ export const AUTO = {
   lease: 10 * 60 * 1000, // бронь ника на время проверки: два запуска не возьмут один ник; упал — бронь истечёт
   maxTries: 5, // столько раз пробуем ник при ошибках архива, потом он ждёт владельца (--queue-errors)
   retryAfter: 60 * 60 * 1000, // повтор после ошибки: через 1 ч, потом 2, 4, 8 ч (удваивается с каждой попыткой)
-  gapMs: 1000, // общий темп: не чаще 1 запроса к архиву в секунду на ВСЕ запуски (AUTOQUEUE_GAP_MS)
+  gapMs: 1000,
+  lagEvery: 60 * 60 * 1000, // п.16: замер отставания архива — раз в час
+  refreshAfter: 24 * 60 * 60 * 1000, // «перевірити актуальність» — не чаще раза в сутки на ник // общий темп: не чаще 1 запроса к архиву в секунду на ВСЕ запуски (AUTOQUEUE_GAP_MS)
   cacheTtl: 6 * 60 * 60 * 1000, // успешный ответ архива переиспользуем 6 часов (повтор ника берёт из кэша то, что уже пришло)
   budget: 45, // запросов к архиву за запуск (лимит Cloudflare Free — 50 на запуск)
   ttl: 30 * DAY,
+  renewAge: 7 * DAY, // п.8: продлеваем вердикт, если его скан старше недели (самые скоро сгорающие — первыми)
+  renewRetry: 6 * 60 * 60 * 1000, // не удалось продлить — этот ник снова не раньше чем через 6 ч
 };
 const HOME = ['tjournal_refugees'];
 const USER_RE = /^[A-Za-z0-9_-]{1,32}$/;
@@ -57,12 +61,13 @@ async function pick(db, mode, now) {
         ORDER BY CASE WHEN EXISTS (SELECT 1 FROM autoqueue_test t2 WHERE t2.user = q.user) THEN 1 ELSE 0 END, q.reports DESC, q.first
         LIMIT 1`).bind(now, now, AUTO.maxTries, AUTO.retryAfter, now).first();
   }
-  return db.prepare(`SELECT q.user, q.name FROM queue q
-      WHERE (q.status = 'new' OR (q.status = 'error' AND COALESCE(q.tries, 0) < ?
+  return db.prepare(`SELECT q.user, q.name, q.status FROM queue q
+      WHERE ((q.status = 'new' OR (q.status = 'error' AND COALESCE(q.tries, 0) < ?
               AND COALESCE(q.checked, 0) + ? * (1 << (MAX(COALESCE(q.tries, 1), 1) - 1)) < ?))
+             AND NOT EXISTS (SELECT 1 FROM verdicts v WHERE v.user = q.user AND v.expires > ?)
+          OR q.status = 'refresh') -- п.16: «перевірити актуальність» — обновить и живой вердикт
         AND COALESCE(q.lease, 0) < ?
-        AND NOT EXISTS (SELECT 1 FROM verdicts v WHERE v.user = q.user AND v.expires > ?)
-      ORDER BY CASE WHEN q.status = 'error' THEN 1 ELSE 0 END, q.reports DESC, q.first
+      ORDER BY CASE q.status WHEN 'new' THEN 0 WHEN 'refresh' THEN 1 ELSE 2 END, q.reports DESC, q.first
       LIMIT 1`).bind(AUTO.maxTries, AUTO.retryAfter, now, now, now).first();
 }
 // Тест: записать итог (или ошибку) в autoqueue_test и снять бронь — очередь не трогаем
@@ -87,6 +92,23 @@ async function pickRecheck(db, now) {
 async function claimRecheck(db, row, now) {
   const r = await db.prepare("INSERT OR IGNORE INTO autoqueue_test (user, name, tags, evidence, raw, t, err, tries) VALUES (?, ?, '[]', NULL, NULL, ?, 'проверяется', 0)")
     .bind(row.user, row.name, now).run();
+  return !!(r && r.meta && r.meta.changes);
+}
+
+// п.8 (владелец 15.11: «прогонять по кругу, пока сервер ничего не делает»): очередь пуста → перепроверяем живой АВТО-вердикт,
+// который сгорит раньше всех и чей скан старше renewAge. Путь тот же, что у «перевірити актуальність»: удачно — новые метки,
+// checked и +30 дней; сорвалось — прежний вердикт без пометки «не вдалося» (фоновая работа), повтор не раньше renewRetry.
+// Ручной вердикт владельца не трогается никогда. Включается AUTOQUEUE_RENEW=1 (только publish).
+async function pickRenew(db, now) {
+  return db.prepare(`SELECT v.user, v.name FROM verdicts v
+      WHERE v.expires > ? AND v.checked < ? AND COALESCE(json_extract(v.evidence, '$.by'), 'auto') != 'manual'
+        AND NOT EXISTS (SELECT 1 FROM queue q WHERE q.user = v.user AND (COALESCE(q.lease, 0) >= ? OR (q.status = 'renew' AND COALESCE(q.checked, 0) > ?)))
+      ORDER BY v.expires, v.user LIMIT 1`).bind(now, now - AUTO.renewAge, now, now - AUTO.renewRetry).first();
+}
+async function claimRenew(db, row, now) {
+  const r = await db.prepare(`INSERT INTO queue (user, name, first, last, reports, status, lease) VALUES (?, ?, ?, ?, 0, 'renew', ?)
+      ON CONFLICT(user) DO UPDATE SET status = 'renew', lease = excluded.lease WHERE COALESCE(queue.lease, 0) < ?`)
+    .bind(row.user, row.name, now, now, now + AUTO.lease, now).run();
   return !!(r && r.meta && r.meta.changes);
 }
 
@@ -190,6 +212,28 @@ export async function runAutoQueue(db, env, opts = {}) {
     try { out.trust = await checkOnePending(db, env, { fetchArchJson, check: opts.trustCheck || check, trustOf, now }); }
     catch (e) { out.trust = { error: String((e && e.message) || e).slice(0, 80) }; }
   }
+  // п.16: насколько архив отстаёт от reddit — раз в час по самой свежей записи в r/tjournal_refugees (одна на весь саб,
+  // ни о ком лично). Так вердикт знает, что архив тогда мог ещё не видеть последних дней.
+  if (!opts.users && (!opts.check || opts.fetch)) { // в тестах с подменённой проверкой без подменённой сети — не ходим в архив
+    try {
+      const st = await db.prepare('SELECT newest, measured FROM archive_state WHERE id = 1').first();
+      if (!st || now - (st.measured || 0) > AUTO.lagEvery) {
+        await gate.acquire();
+        if (++m.requests <= AUTO.budget) {
+          const url = 'https://arctic-shift.photon-reddit.com/api/comments/search?subreddit=tjournal_refugees&limit=1&sort=desc&fields=created_utc,subreddit';
+          const r = await realFetch(url, { signal: AbortSignal.timeout(20000) });
+          const j = await r.json().catch(() => null);
+          if (r.status === 429) gate.block(+r.headers.get('x-ratelimit-reset-at') || 0);
+          if (archOk(url, r.ok, j) && j.data.length) {
+            await db.prepare('INSERT OR REPLACE INTO archive_state (id, newest, measured) VALUES (1, ?, ?)').bind(j.data[0].created_utc * 1000, now).run();
+            out.lagH = Math.max(0, Math.round((now - j.data[0].created_utc * 1000) / 3600000));
+          }
+        }
+      }
+    } catch { /* замер не важнее проверки */ }
+  }
+  const lagNow = await db.prepare('SELECT newest, measured FROM archive_state WHERE id = 1').first().catch(() => null);
+  const lagH = lagNow && lagNow.newest && now - lagNow.measured < 6 * 3600000 ? Math.max(0, Math.round((lagNow.measured - lagNow.newest) / 3600000)) : null;
   // Ручной прогон заданных ников (владелец, для замеров): ВСЕГДА как тест — в autoqueue_test, без публикации
   if (Array.isArray(opts.users) && opts.users.length) {
     for (const raw of opts.users.slice(0, 3)) {
@@ -212,10 +256,11 @@ export async function runAutoQueue(db, env, opts = {}) {
   }
   let races = 0; // бронь перехватил другой запуск — пробуем следующий ник, но не бесконечно
   for (let i = 0; i < (opts.users ? 0 : perRun); i++) {
-    let row = await pick(db, mode, now), recheck = false;
+    let row = await pick(db, mode, now), recheck = false, renew = false;
     if (!row && mode === 'test' && String(env.AUTOQUEUE_RECHECK) === '1') { row = await pickRecheck(db, now); recheck = !!row; }
+    if (!row && mode === 'publish' && String(env.AUTOQUEUE_RENEW) === '1') { row = await pickRenew(db, now); renew = !!row; if (row) row.status = 'renew'; }
     if (!row) break;
-    if (!(await (recheck ? claimRecheck(db, row, now) : claim(db, row.user, now)))) { if (++races < 5) i--; continue; }
+    if (!(await (recheck ? claimRecheck(db, row, now) : renew ? claimRenew(db, row, now) : claim(db, row.user, now)))) { if (++races < 5) i--; continue; }
     const name = USER_RE.test(row.name) ? row.name : row.user;
     if (isServiceBot(name)) {
       if (mode === 'test') await testRecord(db, row.user, name, now, { tags: ['skip'], ev: {} }, null);
@@ -230,28 +275,54 @@ export async function runAutoQueue(db, env, opts = {}) {
     } catch (e) {
       // архив не ответил / ответил не полностью — НЕ вердикт: ошибка, повтор позже
       if (mode === 'test') { await testRecord(db, row.user, name, now, null, String((e && e.message) || e).slice(0, 200)); out.done.push({ user: name, error: String((e && e.message) || e).slice(0, 80) }); continue; }
-      await db.prepare("UPDATE queue SET status = 'error', tries = COALESCE(tries, 0) + 1, checked = ?, err = ?, lease = 0 WHERE user = ?")
-        .bind(now, String((e && e.message) || e).slice(0, 200), row.user).run();
-      out.done.push({ user: name, error: String((e && e.message) || e).slice(0, 80) });
+      if (row.status === 'renew') { // фоновое продление сорвалось: вердикт как был, повтор позже (renewRetry)
+        await db.prepare("UPDATE queue SET checked = ?, err = ?, lease = 0 WHERE user = ?").bind(now, String((e && e.message) || e).slice(0, 200), row.user).run();
+      } else if (row.status === 'refresh') { // обновление не вышло: прежний вердикт остаётся, с пометкой
+        await db.batch([
+          db.prepare('UPDATE verdicts SET upd_fail = ? WHERE user = ?').bind(now, row.user),
+          db.prepare("UPDATE queue SET status = 'checked', checked = ?, err = ?, lease = 0 WHERE user = ?").bind(now, String((e && e.message) || e).slice(0, 200), row.user),
+        ]);
+      } else {
+        await db.prepare("UPDATE queue SET status = 'error', tries = COALESCE(tries, 0) + 1, checked = ?, err = ?, lease = 0 WHERE user = ?")
+          .bind(now, String((e && e.message) || e).slice(0, 200), row.user).run();
+      }
+      out.done.push({ user: name, error: String((e && e.message) || e).slice(0, 80), refresh: row.status === 'refresh' || undefined, renew: renew || undefined });
+      if (renew) continue;
+      if (opts.onResult) await opts.onResult(row.user, null).catch(() => {});
       continue;
     }
+    if (lagH != null) v.ev.lagH = lagH; // п.16: на сколько часов архив тогда отставал (общий замер, не о человеке)
     const ev = JSON.stringify(v.ev);
     const raw = JSON.stringify(v.raw || {});
     if (mode === 'test') {
       await testRecord(db, row.user, name, now, v, null);
     } else {
-      // публикация: только если живого вердикта всё ещё нет (старые не трогаем); checked — реальная дата скана
-      await db.batch([
-        db.prepare(`INSERT INTO verdicts (user, name, tags, evidence, checked, updated, expires)
+      // публикация: новому нику — если живого вердикта всё ещё нет; по запросу «перевірити актуальність» (refresh) —
+      // обновляем и живой, но НИКОГДА не ручной вердикт владельца (ev.by = 'manual'). checked — реальная дата скана.
+      const upd = row.status === 'refresh' || row.status === 'renew';
+      const fresh = upd
+        ? db.prepare(`UPDATE verdicts SET name = ?, tags = ?, evidence = ?, checked = ?, updated = ?, expires = ?, upd_fail = NULL
+            WHERE user = ? AND COALESCE(json_extract(evidence, '$.by'), 'auto') != 'manual'`)
+          .bind(name, JSON.stringify(v.tags), ev.length > 2000 ? null : ev, now, now, now + AUTO.ttl, row.user)
+        : db.prepare(`INSERT INTO verdicts (user, name, tags, evidence, checked, updated, expires)
             SELECT ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM verdicts v WHERE v.user = ? AND v.expires > ?)
             ON CONFLICT(user) DO UPDATE SET name = excluded.name, tags = excluded.tags, evidence = excluded.evidence,
-              checked = excluded.checked, updated = excluded.updated, expires = excluded.expires`)
-          .bind(row.user, name, JSON.stringify(v.tags), ev.length > 2000 ? null : ev, now, now, now + AUTO.ttl, row.user, now),
+              checked = excluded.checked, updated = excluded.updated, expires = excluded.expires, upd_fail = NULL`)
+          .bind(row.user, name, JSON.stringify(v.tags), ev.length > 2000 ? null : ev, now, now, now + AUTO.ttl, row.user, now);
+      const stmts = [fresh];
+      // refresh ника без вердикта (истёк) — как новый
+      if (upd) stmts.push(db.prepare(`INSERT INTO verdicts (user, name, tags, evidence, checked, updated, expires)
+            SELECT ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM verdicts v WHERE v.user = ?)`)
+          .bind(row.user, name, JSON.stringify(v.tags), ev.length > 2000 ? null : ev, now, now, now + AUTO.ttl, row.user));
+      await db.batch([
+        ...stmts,
         db.prepare('INSERT OR REPLACE INTO verdict_raw (user, raw, t) VALUES (?, ?, ?)').bind(row.user, raw, now),
-        db.prepare("UPDATE queue SET status = 'checked', checked = ?, err = NULL, lease = 0 WHERE user = ?").bind(now, row.user),
+        // продление оставляет статус 'renew' (дата — для паузы между продлениями), остальное — checked
+        db.prepare("UPDATE queue SET status = ?, checked = ?, err = NULL, lease = 0 WHERE user = ?").bind(renew ? 'renew' : 'checked', now, row.user),
       ]);
     }
-    out.done.push(recheck ? { user: name, tags: v.tags, recheck: true } : { user: name, tags: v.tags });
+    out.done.push(recheck ? { user: name, tags: v.tags, recheck: true } : { user: name, tags: v.tags, refresh: row.status === 'refresh' || undefined, renew: renew || undefined });
+    if (mode === 'publish' && opts.onResult) await opts.onResult(row.user, v).catch(() => {});
   }
   out.requests = m.requests;
   globalThis.setTimeout = realSetTimeout;

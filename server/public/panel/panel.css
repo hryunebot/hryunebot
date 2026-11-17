@@ -1,0 +1,63 @@
+:root {
+  --bg: #12141a; --card: #1b1e27; --line: #2a2e3a; --text: #e7e9ee; --mut: #9097a6;
+  --pink: #c74f7f; --pink2: #e07aa3; --ok: #4caf7a; --warn: #e0a84c; --err: #e06363;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+header { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; justify-content: space-between; padding: 14px 16px; border-bottom: 1px solid var(--line); }
+h1 { font-size: 18px; margin: 0; }
+h2 { font-size: 15px; margin: 0 0 4px; }
+h3 { font-size: 13px; margin: 14px 0 4px; color: var(--mut); font-weight: 600; }
+main { max-width: 1100px; margin: 0 auto; padding: 16px; display: grid; gap: 16px; }
+.hdr-right { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.mut { color: var(--mut); font-size: 13px; margin: 0 0 8px; }
+.err { color: var(--err); }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; min-width: 0; }
+.grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 16px; }
+#app { display: grid; gap: 16px; }
+#app[hidden], #login[hidden] { display: none; }
+.btn { background: var(--pink); color: #fff; border: 0; border-radius: 8px; padding: 7px 14px; font: inherit; cursor: pointer; }
+.btn:hover { background: var(--pink2); }
+.btn.ghost { background: transparent; border: 1px solid var(--line); color: var(--mut); }
+.btn:focus-visible, input:focus-visible { outline: 2px solid var(--pink2); outline-offset: 2px; }
+form { display: flex; gap: 8px; flex-wrap: wrap; }
+input { flex: 1 1 240px; min-width: 0; background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font: inherit; }
+
+.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+.kpi { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
+.kpi b { display: block; font-size: 26px; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.kpi span { color: var(--mut); font-size: 13px; }
+.kpi small { display: block; color: var(--mut); font-size: 12px; margin-top: 2px; }
+.kpi.warn b { color: var(--warn); }
+
+.chart svg { width: 100%; height: auto; display: block; }
+.chart .sum { font-size: 13px; color: var(--mut); margin-top: 6px; line-height: 1.6; }
+.chart .sum b { color: var(--text); font-variant-numeric: tabular-nums; }
+.chart .empty { color: var(--mut); font-size: 13px; padding: 20px 0; }
+.bars { display: grid; gap: 6px; }
+.bar { display: grid; grid-template-columns: minmax(110px, 36%) 1fr 74px; gap: 8px; align-items: center; font-size: 14px; }
+.bar .track { background: var(--bg); border-radius: 4px; height: 12px; overflow: hidden; }
+.bar .fill { background: var(--pink); height: 100%; border-radius: 4px; }
+.bar .num { text-align: right; font-variant-numeric: tabular-nums; color: var(--mut); }
+
+.dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; margin: 0; font-size: 14px; }
+.dl dt { color: var(--mut); }
+.dl dd { margin: 0; font-variant-numeric: tabular-nums; }
+
+.rep { border-top: 1px solid var(--line); padding: 8px 0; font-size: 14px; }
+.rep:first-child { border-top: 0; }
+.rep .meta { color: var(--mut); font-size: 12px; }
+.rep .txt { white-space: pre-wrap; word-break: break-word; }
+
+.chip { display: inline-block; background: var(--bg); border: 1px solid var(--line); border-radius: 999px; padding: 2px 9px; font-size: 13px; margin: 2px 2px 2px 0; }
+.chip.man { border-color: var(--warn); color: var(--warn); }
+#mvOut { margin-top: 12px; display: grid; gap: 8px; }
+#mvOut input[type=text] { width: 100%; }
+.mvhead { font-size: 16px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.mvnums { font-size: 13px; color: var(--mut); display: grid; gap: 2px; }
+.mvquick, .mvbtns { display: flex; gap: 8px; flex-wrap: wrap; }
+.mvgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 6px 16px; margin-top: 8px; }
+.mvrow { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 14px; }
+.mvrow select { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; font: inherit; width: 58%; }
+details summary { cursor: pointer; color: var(--mut); font-size: 14px; margin-top: 10px; }
+a { color: var(--pink2); }

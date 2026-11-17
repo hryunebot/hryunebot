@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<title>Хрюнебот — панель</title>
+<link rel="icon" href="/download/icon.png">
+<link rel="stylesheet" href="panel.css">
+</head>
+<body>
+<header>
+  <h1>🐽 Хрюнебот — панель</h1>
+  <div class="hdr-right">
+    <span id="updated" class="mut"></span>
+    <button id="refresh" class="btn" hidden>Обновить</button>
+    <button id="logout" class="btn ghost" hidden>Выйти</button>
+  </div>
+</header>
+
+<main>
+  <section id="login" class="card" hidden>
+    <h2>Вход</h2>
+    <p class="mut">Ключ админа (тот, что в admin-key.txt). Хранится только в этом браузере.</p>
+    <form id="loginForm">
+      <input id="key" type="password" autocomplete="current-password" placeholder="ключ админа" required minlength="16">
+      <button class="btn" type="submit">Войти</button>
+    </form>
+    <p id="loginErr" class="err" hidden></p>
+  </section>
+
+  <div id="app" hidden>
+    <section class="kpis" id="kpis"></section>
+
+    <section class="card" id="manualCard">
+      <h2>Ручной вердикт</h2>
+      <p class="mut">Ник или ссылка на профиль. Ручное решение автоматика не перезаписывает, живёт год. Причину видишь только ты.</p>
+      <form id="mvForm">
+        <input id="mvNick" type="text" placeholder="u/ник или ссылка" autocomplete="off" required>
+        <button class="btn" type="submit">Найти</button>
+      </form>
+      <div id="mvOut"></div>
+      <details id="mvListBox">
+        <summary>Мои ручные решения</summary>
+        <div id="mvList"></div>
+      </details>
+    </section>
+
+    <section class="grid2">
+      <div class="card">
+        <h2>Новые установки по дням</h2>
+        <p class="mut">Установка = один браузер, не человек.</p>
+        <div id="chInstalls" class="chart"></div>
+      </div>
+      <div class="card">
+        <h2>Проверено ников по дням</h2>
+        <p class="mut">По дате проверки живых вердиктов.</p>
+        <div id="chChecked" class="chart"></div>
+      </div>
+    </section>
+
+    <section class="grid2">
+      <div class="card">
+        <h2>Метки в базе</h2>
+        <div id="tags" class="bars"></div>
+      </div>
+      <div class="card">
+        <h2>Когда сгорят вердикты</h2>
+        <p class="mut">Вердикт живёт 30 дней. Автопродление перепроверяет их заранее, так что столбики будут сдвигаться вправо.</p>
+        <div id="chExpiring" class="chart"></div>
+      </div>
+    </section>
+
+    <section class="grid2">
+      <div class="card">
+        <h2>Автоочередь</h2>
+        <dl id="queue" class="dl"></dl>
+        <h3>Новые ники в очереди по дням</h3>
+        <div id="chQueue" class="chart"></div>
+      </div>
+      <div class="card">
+        <h2>Участие</h2>
+        <dl id="part" class="dl"></dl>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Сообщения об ошибках из Telegram</h2>
+      <div id="reports"></div>
+    </section>
+  </div>
+</main>
+<script src="panel.js"></script>
+</body>
+</html>

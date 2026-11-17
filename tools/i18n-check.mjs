@@ -12,14 +12,18 @@ vm.runInContext(read('i18n.js') + '\nthis.UK = I18N_UK;', ctx);
 const dict = ctx.UK;
 
 const keys = new Set();
-for (const f of ['content.js', 'dashboard.js', 'background.js']) {
-  const src = read(f);
+const scan = (src) => {
   for (const m of src.matchAll(/\bT\(\s*'((?:[^'\\]|\\.)*)'/g)) keys.add(m[1].replace(/\\'/g, "'"));
-}
+  for (const m of src.matchAll(/\bN\([^;\n]*?'([^'\n]*\|[^'\n]*)'\)/g)) keys.add(m[1]); // формы числа: N(n, 'одна|две|пять')
+};
+for (const f of ['content.js', 'dashboard.js', 'background.js', 'score.js', 'sync.js']) scan(read(f));
+scan(readFileSync(new URL('../server/src/bot.js', import.meta.url), 'utf8')); // Telegram-бот говорит теми же словами
 for (const m of read('dashboard.html').matchAll(/data-tp?="([^"]*)"/g)) keys.add(m[1]);
 // Сообщения сервера приходят по-русски и переводятся в background.js — они тоже должны быть в словаре.
-const server = readFileSync(new URL('../server/src/index.js', import.meta.url), 'utf8');
-for (const m of server.matchAll(/fail\(\d+, '([^']*)'\)|json\(\{ error: '([^']*)' \}/g)) keys.add(m[1] || m[2]);
+for (const f of ['index.js', 'sync.js', 'trust.js']) {
+  const server = readFileSync(new URL('../server/src/' + f, import.meta.url), 'utf8');
+  for (const m of server.matchAll(/fail\(\d+, '([^']*)'\)|json\(\{ error: '([^']*)' \}/g)) keys.add(m[1] || m[2]);
+}
 
 const missing = [...keys].filter((k) => !(k in dict));
 const unused = Object.keys(dict).filter((k) => !keys.has(k));

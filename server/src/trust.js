@@ -43,8 +43,17 @@ export function newCode() {
   return 'hryu-' + [...b].map((x) => A[x % A.length]).join('');
 }
 
-// SQL: голос/жалоба засчитывается в общий слой, только если её участник привязан к довіреному (не отозванному) аккаунту
+// SQL: кто считается в общем слое (13.11, владелец: «не деанонить людей ради оценки») — ЛЮБАЯ установка старше
+// VOTER_AGE_DAYS (по умолч. 7; свежие для накрутки бесполезны), кроме отозванных владельцем. Подтверждать ник НЕ нужно.
+export const voterAgeMs = (env) => Math.min(Math.max(parseInt(env && env.VOTER_AGE_DAYS, 10) >= 0 ? parseInt(env.VOTER_AGE_DAYS, 10) : 7, 0), 365) * 86400000;
+export const VOTER_JOIN = (alias, env) => `JOIN members tm ON tm.token_hash = ${alias}.member
+  AND tm.created <= CAST(strftime('%s','now') AS INTEGER) * 1000 - ${voterAgeMs(env)}
+  AND NOT EXISTS (SELECT 1 FROM trusted tr WHERE tr.acct = tm.acct AND tr.revoked IS NOT NULL)`;
+// НОВЫЕ (не базовые) метки в общем слое (владелец 13.11: «довірені — за новые метки, не за карму») — только довірені
+// (не отозванные), один аккаунт = один голос. Базовые метки и жалобы — VOTER_JOIN выше, без подтверждения ника.
 export const TRUSTED_JOIN = (alias) => `JOIN members tm ON tm.token_hash = ${alias}.member JOIN trusted tt ON tt.acct = tm.acct AND tt.revoked IS NULL`;
+// один человек = один голос: устройства одной синхронизации (личность), иначе подтверждённый аккаунт, иначе установка
+export const PERSON = `COALESCE('s:' || (SELECT sd.ident FROM sync_devices sd WHERE sd.token_hash = tm.token_hash), 'a:' || tm.acct, 'm:' || tm.token_hash)`;
 
 // Статус для участника (без ника)
 export async function trustStatus(db, member) {

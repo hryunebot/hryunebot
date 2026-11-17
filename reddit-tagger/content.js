@@ -1056,7 +1056,7 @@
         short ? hitShortHtml(h) : hitFullHtml(h), hitName(h) + (hitUnsure(h) ? ' ?' : '') + ' — ' + hitWhy(h) + '\n' + tip);
       items.push(b);
     }
-    for (const [t, c] of sharedShown) items.push(badgeSpan('rt-shared', esc(`${t} ×${c}`), T('Общая метка — доверенных пользователей: {n}', { n: c }) + '\n' + tip));
+    for (const [t, c] of sharedShown) items.push(badgeSpan('rt-shared', esc(`${t} ×${c}`), T('Общая метка — поставили: {n}', { n: N(c, 'человек|человека|человек') }) + '\n' + tip));
     // «свій» — полоска сразу справа от ника (или текстовая плашка — настройка «Мітка «свій»»)
     if (trusted) {
       if (settings.trustStyle !== 'text') { const bar = document.createElement('span'); bar.className = 'rt-trust-bar'; bar.title = T('свой'); wrap.append(bar); }
@@ -1280,8 +1280,9 @@
     const tags = patch ? patch.tags || [] : [];
     const sent = [];
     if (groupOn() && group.share !== false) sent.push(api('/vote', { items: [{ user: name, tags, sub }] }));
-    // В общий слой — только базовые метки (сервер свои тоже отбросит).
-    if (pubOn()) sent.push(api('/vote', { items: [{ user: name, tags: tags.filter((t) => DEFAULT_PRESETS.includes(t)), sub }] }, true));
+    // В общий слой: базовые метки — всегда; свои — только если эта установка довірена (иначе свои с устройства не уходят;
+    // сервер всё равно примет свои только от довіреного).
+    if (pubOn()) sent.push(api('/vote', { items: [{ user: name, tags: tags.filter((t) => DEFAULT_PRESETS.includes(t) || trustedMe), sub }] }, true));
     let sharedFail = false;
     if (sent.length) {
       sharedFail = (await Promise.all(sent)).some((x) => x === null);
@@ -1352,6 +1353,7 @@
   function checkState(k) {
     const sv = srvVerdict(k), h = hist[k], s = shared.get(k) || {};
     const own = h && h.v === 7 && !histQueued.has(k);
+    if (sv && sv.updFail) return { kind: 'warn', text: T('Обновление {u} не удалось (архив не ответил) — показан прежний результат от {d}', { u: dayOf(sv.updFail), d: dayOf(sv.checked) }) };
     if (sv) return sv.stale ? { kind: 'warn', text: T('Сервер сейчас не ответил — показан результат из памяти браузера ({d})', { d: dayOf(sv.checked) }) } : { kind: 'ok', text: '' };
     if (histNow.k === k) {
       if (histNow.stage === 'wait') return { kind: 'wait', text: T('Жду лимит reddit — ещё {s} с. Можно закрыть карточку, проверка продолжится.', { s: Math.max(1, Math.round(((histNow.until || 0) - Date.now()) / 1000)) }) };
@@ -1370,6 +1372,7 @@
     if (!autoHere(pop?.dataset.sub)) return { kind: 'none', text: T('Этого ника в базе нет. Сам Хрюнебот проверяет историю только у ников из r/{s} — здесь видны готовые результаты.', { s: (settings.autoSubs || []).join(', r/') }) };
     return { kind: 'none', text: T('Ещё не проверяли — проверка начнётся, когда ник появится на экране') };
   }
+  // п.16: архив отстаёт от reddit — если тогда отставал заметно, честно пишем (последних дней он мог не видеть)
   function srcLabel(h) {
     const src = hitSource(h);
     if (src === 'owner') return T('проверено владельцем, {d}', { d: dayOf(h.srv.checked) });
@@ -1429,13 +1432,18 @@
     if (oneSrc) out.push(`<div class="rt-src rt-src1">${esc(T('Источник меток: {s}', { s: oneSrc }))}</div>`);
     if (u?.tags?.length) out.push(line('🏷', `<b>${esc(u.tags.join(', '))}</b>`, T('ваша метка — видите вы{p}', { p: pubOn() ? T(' и (базовые) общий слой') : '' })));
     const shr = Object.entries(st).filter(([t]) => !u?.tags?.includes(t));
-    if (shr.length) out.push(line('👥', esc(shr.map(([t, c]) => `${t} ×${c}`).join(', ')), T('общая метка: столько доверенных её поставили')));
+    if (shr.length) out.push(line('👥', esc(shr.map(([t, c]) => `${t} ×${c}`).join(', ')), T('общая метка: столько человек её поставили')));
     const oc = outerComp(k), mine = (u?.complaints || []).length;
-    if (oc.p || mine) out.push(line('⚠', esc(oc.p ? T('Жалобы: {p}', { p: N(oc.p, 'человек|человека|человек') }) : T('Ваша жалоба')), oc.p ? T('общий слой и группа') : T('видна вам; в общий счёт — от доверенных')));
-    if (!out.some((x) => !x.includes('rt-state')) && cs.kind === 'ok') {
+    if (oc.p || mine) out.push(line('⚠', esc(oc.p ? T('Жалобы: {p}', { p: N(oc.p, 'человек|человека|человек') }) : T('Ваша жалоба')), oc.p ? T('общий слой и группа') : T('видна вам; всем — когда пожалуются ещё несколько человек')));
+    // «Проверено — меток нет»: если, кроме строки состояния и подписей источника, ничего нет (баг 1.3.99: строка свежести
+    // архива считалась содержимым — у чистых ников пропадал вывод «міток немає» вместе с источником и датой)
+    if (!out.some((x) => !x.includes('rt-state') && !x.includes('rt-src1')) && cs.kind === 'ok') {
       const sv = srvVerdict(k);
       out.push(line('✓', esc(T('Проверено — меток нет')), sv ? srcLabel({ srv: sv }) : srcLabel({}), 'rt-clean'));
     }
+    // п.16: свежесть архива на момент серверной проверки — общий показатель по TJ, не полнота истории этого ника (в конце)
+    const svx = srvVerdict(k);
+    if (svx && !(svx.ev && svx.ev.by === 'manual')) out.push(`<div class="rt-src rt-src1">${esc(archiveFresh(svx.ev))}</div>`);
     return out.join('');
   }
   function detailsHtml(k) {
@@ -1460,6 +1468,9 @@
 
   let detailsOpen = false;
   try { chrome.storage.local.get('rt_ui').then((d) => { detailsOpen = !!(d.rt_ui && d.rt_ui.details); }, () => {}); } catch { /* фон недоступен */ }
+  // довірена ли эта установка (статус кладут настройки) — только чтобы решать, слать ли СВОИ метки в общий слой
+  let trustedMe = false;
+  try { chrome.storage.local.get('rt_trusted').then((d) => { trustedMe = d.rt_trusted === true; }, () => {}); } catch { /* фон недоступен */ }
   function closePop(restore = true) {
     if (!pop) return;
     const w = pop.rtWrap;
@@ -1521,10 +1532,11 @@
         <summary>${T('Подробности и расчёт')}</summary>
         <div class="rt-details"></div>
         <div class="rt-row rt-links">
-          ${autoHere(sub) ? `<button type="button" class="rt-link rt-recheck">${T('🔄 Проверить заново')}</button>` : ''}
+          <button type="button" class="rt-link rt-recheck">${T('🔄 Проверить заново')}</button>
           <a class="rt-link" href="https://rosint.dev/?u=${encodeURIComponent(name)}" target="_blank" rel="noopener noreferrer">${T('История в rosint ↗')}</a>
           <button type="button" class="rt-link rt-del">${T('Удалить всё моё про этот ник')}</button>
         </div>
+        <div class="rt-st rt-st-rc" aria-live="polite"></div>
       </details>`;
 
     const $p = (s) => pop.querySelector(s);
@@ -1618,12 +1630,23 @@
           () => status('.rt-st-rv', 'ok', off ? T('✓ Оценка снята') : T('✓ Оценка сохранена (видите только вы)')),
           (er) => status('.rt-st-rv', 'err', T('Не сохранилось: {e}', { e: er.message || er })));
         $p('.rt-review').innerHTML = reviewHtml(k);
-      } else if (t.matches('.rt-recheck')) { // перепроверить сейчас, не глядя на кэш; серверный вердикт не прячем (1.3.88)
+      } else if (t.matches('.rt-recheck')) { // перепроверить: на сервере — через архив (п.16), у себя — если ник из своих сабов
         shared.delete(k);
         needLookup(k);
         forced.add(k);
-        bumpHist(k, name, sub, true);
+        if (autoHere(sub)) bumpHist(k, name, sub, true);
         refreshPop();
+        t.disabled = true;
+        api('/refresh', { user: name }, 'open').then((r) => {
+          const msg = !r ? T('Сервер не ответил — попробуйте позже')
+            : r.status === 'queued' ? T('Поставлено на обновление через архив — результат появится через несколько минут')
+            : r.status === 'fresh' ? T('Проверено меньше суток назад — данные актуальные')
+            : r.status === 'manual' ? T('Это ручной вердикт владельца — автоматика его не обновляет')
+            : r.status === 'busy' ? T('Уже в очереди на проверку')
+            : r.status === 'limit' ? T('Сегодня слишком много запросов на обновление — попробуйте завтра') : '';
+          if (pop && pop.isConnected) { const el = pop.querySelector('.rt-st-rc'); if (el) { el.textContent = msg; el.className = 'rt-st rt-st-rc ' + (r && r.status === 'queued' ? 'rt-ok' : 'rt-busy'); } }
+          t.disabled = false;
+        });
       } else if (t.matches('.rt-del')) {
         if (confirm(T('Удалить u/{n} из списка?', { n: name }))) { saveUser(k, name, null).then(() => closePop()); }
       }

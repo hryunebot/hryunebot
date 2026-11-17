@@ -671,6 +671,15 @@ function hitWhy(h) {
   if (h.verdict === 'unclear') return T('Пишет в {s} ({c}); оценки там смешанные или их мало (+{u}/−{d}) — поэтому с «?»', { s: subs(), c: cnt, u: h.up || 0, d: h.down || 0 });
   return T('Пишет в {s} ({c}), и там его плюсуют (+{u}/−{d})', { s: subs(), c: cnt, u: h.up || 0, d: h.down || 0 });
 }
+// Свежесть архива на момент проверки (п.16): общий замер по r/tjournal_refugees, НЕ о человеке и не подтверждает полноту
+// его истории. Нет замера — так и пишем.
+function archiveFresh(ev) {
+  var l = ev ? ev.lagH : null;
+  if (l == null || !isFinite(+l)) return T('свежесть архива неизвестна');
+  l = num(l);
+  if (l < 1) return T('На момент проверки самая свежая запись TJ в архиве была меньше часа назад');
+  return T('На момент проверки самая свежая запись TJ в архиве была примерно {l} назад', { l: l >= 36 ? N(Math.round(l / 24), 'сутки|суток|суток') : N(l, 'час|часа|часов') });
+}
 // Источник метки для карточки: auto (автоматика) | owner (проверено владельцем) | own (ваша проверка в браузере)
 function hitSource(h) {
   if (h && h.srv) return h.srv.ev && h.srv.ev.by === 'manual' ? 'owner' : 'auto';

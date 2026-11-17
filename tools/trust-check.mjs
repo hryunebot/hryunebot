@@ -34,7 +34,7 @@ const fresh = () => {
   sq.prepare('INSERT INTO admin (id,key_hash) VALUES (1,?)').run(H);
   const db = sq;
   DB = { prepare: (q) => new St(db, q), batch: async (ss) => Promise.all(ss.map((s) => (/^\s*SELECT/i.test(s.q) ? s.all() : s.run()))) };
-  ENV = { DB, TRUST_SECRET: 'test-trust-secret-0123456789', TRUST_TAG_MIN: '2', TRUST_COMPLAINT_MIN: '2', AUTOQUEUE: 'test' };
+  ENV = { DB, TRUST_SECRET: 'test-trust-secret-0123456789', TRUST_TAG_MIN: '2', TRUST_COMPLAINT_MIN: '2', AUTOQUEUE: 'test', VOTER_AGE_DAYS: '0' };
   comments = {}; // ник(lower) → [{ body, subreddit, created_utc }]
   verdict = {}; // ник(lower) → { tags, ev } — что «вернёт» проверка ника
   archDown = false; downFor = new Set(); // весь архив / архив по отдельным авторам не отвечает
@@ -107,32 +107,49 @@ await scenario('две установки одного аккаунта', async 
   ok('2 установки одного аккаунта = 1 голос (порог 2 не пройден)', !(L.users.target_x && L.users.target_x['орк']), JSON.stringify(L.users));
 });
 
-await scenario('общие метки: только довірені, снятие голоса', async () => {
-  const tA = await join_(), tC = await join_(), tD = await join_();
-  await trustNick(tA, 'Good_Guy'); await trustNick(tC, 'Second_Guy');
-  await vote(tA, 'Target_X', ['орк']); await vote(tD, 'Target_X', ['орк']); // tD — не довірений
+// 13.11 (владелец): общий слой НЕ требует подтверждения ника — считается любая установка старше VOTER_AGE_DAYS
+await scenario('общие метки: любые установки, один человек = один голос, снятие голоса', async () => {
+  const tA = await join_(), tB = await join_(), tC = await join_(), tD = await join_();
+  await trustNick(tA, 'Good_Guy'); await trustNick(tB, 'Good_Guy'); // две установки одного аккаунта
+  await vote(tA, 'Target_X', ['орк']); await vote(tB, 'Target_X', ['орк']);
   let L = await lookup(tD, ['target_x']);
-  ok('недовірений голос не считается (2 голоса, из них довірений 1)', !(L.users.target_x && L.users.target_x['орк']));
-  await vote(tC, 'Target_X', ['орк']);
+  ok('1 аккаунт (2 установки) = 1 голос — порог 2 не пройден', !(L.users.target_x && L.users.target_x['орк']));
+  await vote(tC, 'Target_X', ['орк']); // tC — без подтверждения ника
   L = await lookup(tD, ['target_x']);
-  ok('2 разных довірених аккаунта → общая метка видна (порог 2)', L.users.target_x && L.users.target_x['орк'] === 2, JSON.stringify(L.users));
-  ok('  порог отдаётся клиенту', L.minVotes === 2 && L.trusted === true);
+  ok('неподтверждённая установка считается → метка видна (порог 2)', L.users.target_x && L.users.target_x['орк'] === 2, JSON.stringify(L.users));
+  ok('  порог отдаётся клиенту', L.minVotes === 2);
   await vote(tC, 'Target_X', []);
   L = await lookup(tD, ['target_x']);
   ok('пользователь снял свой голос — общая метка пересчитана (пропала)', !(L.users.target_x && L.users.target_x['орк']));
 });
 
-await scenario('жалобы: только довірені, по аккаунтам', async () => {
-  const tA = await join_(), tB = await join_(), tC = await join_(), tD = await join_();
-  await trustNick(tA, 'Good_Guy'); await trustNick(tB, 'Good_Guy'); await trustNick(tC, 'Second_Guy');
+await scenario('новые (свои) метки в общем слое — только от довірених', async () => {
+  const tA = await join_(), tC = await join_(), tD = await join_(), tE = await join_();
+  await trustNick(tA, 'Good_Guy'); await trustNick(tC, 'Second_Guy');
+  await vote(tD, 'Target_N', ['шиз']); await vote(tE, 'Target_N', ['шиз']); // недовірені
+  ok('недовірені: новая метка в общий слой не записывается', sq.prepare("SELECT COUNT(*) n FROM votes WHERE group_id = 'public' AND tag = 'шиз'").get().n === 0);
+  await vote(tA, 'Target_N', ['шиз']);
+  let L = await lookup(tD, ['target_n']);
+  ok('1 довірений — новая метка ещё не видна (порог 2)', !(L.users.target_n && L.users.target_n['шиз']), JSON.stringify(L.users));
+  await vote(tC, 'Target_N', ['шиз', 'орк']); await vote(tD, 'Target_N', ['орк']);
+  L = await lookup(tE, ['target_n']);
+  ok('2 довірених — новая метка видна; базовая — от довіреного + недовіреного тоже', L.users.target_n && L.users.target_n['шиз'] === 2 && L.users.target_n['орк'] === 2, JSON.stringify(L.users));
+});
+
+await scenario('жалобы: любые установки, свежие (< 7 дней) не считаются', async () => {
+  ENV.VOTER_AGE_DAYS = '7';
+  const tA = await join_(), tB = await join_(), tD = await join_();
   const cmp = (t, thing) => call('POST', '/complain', { user: 'Target_Y', thing, sub: 'tjournal_refugees' }, A(t));
-  const sts = [(await cmp(tA, 't1_a'))[0], (await cmp(tB, 't1_b'))[0], (await cmp(tD, 't1_d'))[0]];
+  const sts = [(await cmp(tA, 't1_a'))[0], (await cmp(tB, 't1_b'))[0]];
   ok('жалоба принимается (200) — регрессия «env is not defined»', sts.every((x) => x === 200), JSON.stringify(sts));
   let L = await lookup(tD, ['target_y']);
-  ok('1 аккаунт (2 установки) + недовірений — не видны', !L.complaints.target_y);
-  await cmp(tC, 't1_c');
+  ok('2 свежие установки — не видны (защита от накрутки новыми установками)', !L.complaints.target_y, JSON.stringify(L.complaints));
+  sq.prepare('UPDATE members SET created = ?').run(Date.now() - 8 * 86400000);
   L = await lookup(tD, ['target_y']);
-  ok('2 довірених аккаунта — видны', L.complaints.target_y && L.complaints.target_y.p === 2, JSON.stringify(L.complaints));
+  ok('те же установки через 8 дней — видны, без подтверждения ника', L.complaints.target_y && L.complaints.target_y.p === 2, JSON.stringify(L.complaints));
+  const [, C] = await call('GET', '/complaints', null, A(tD));
+  ok('  GET /complaints отдаёт обе жалобы', (C.complaints || C.items || []).filter((x) => x.user === 'target_y').length === 2, JSON.stringify(C).slice(0, 300));
+  ENV.VOTER_AGE_DAYS = '0';
 });
 
 await scenario('отзыв доверия владельцем и возврат', async () => {

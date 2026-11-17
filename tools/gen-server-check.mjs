@@ -6,6 +6,7 @@
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 
 const ROOT = new URL('../', import.meta.url);
+const i18n = readFileSync(new URL('reddit-tagger/i18n.js', ROOT), 'utf8');
 const score = readFileSync(new URL('reddit-tagger/score.js', ROOT), 'utf8');
 const bg = readFileSync(new URL('reddit-tagger/background.js', ROOT), 'utf8');
 
@@ -17,9 +18,6 @@ const noop = { addListener() {} };
 const chrome = { runtime: { onMessage: noop, getManifest: () => ({ version: 'server' }) }, action: { onClicked: noop },
   storage: { local: { get: async () => ({}), set: async () => {} } }, tabs: { create() {} } };
 const importScripts = undefined;
-const setLang = () => {};
-const T = (s) => s;
-const N = (n, f) => (+n || 0) + ' ' + String(f).split('|')[2];
 // archGate — общий «шлагбаум» к архиву (как в check-tj): сервер подставляет свой счётчик запросов (лимит Cloudflare).
 let archGate = null;
 export function setArchGate(g) { archGate = g; }
@@ -27,13 +25,17 @@ export function setArchGate(g) { archGate = g; }
 let archFetchImpl = null;
 export function setArchFetch(f) { archFetchImpl = f; }
 
+// ===== reddit-tagger/i18n.js (переводы UA/RU — Telegram-бот говорит на языке пользователя) =====
+${i18n}
+
 // ===== reddit-tagger/score.js =====
 ${score}
 
 // ===== reddit-tagger/background.js =====
 ${bg}
 
-export { archFull, archVerdict, isServiceBot, archOk, trustOf };
+export { archFull, archVerdict, isServiceBot, archOk, trustOf, archiveFresh, hitsFromVerdict, hitName, hitWhy, hitUnsure, hitCount, isWeakHit, trustedPoints,
+  botPoints, botPercent, homeVotes, num, setLang, T, N, LOCALE };
 `;
 
 const target = new URL('server/src/check.gen.js', ROOT);
